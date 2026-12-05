@@ -23,12 +23,56 @@
 #include <QActionGroup>
 #include <QDebug>
 
+static void ensureDaemonRunning() {
+#ifdef Q_OS_WIN
+    QProcess check;
+    check.start("tasklist", {"/FI", "IMAGENAME eq rmousebuttoncontrol.exe", "/NH"});
+    if (check.waitForFinished(1500) &&
+        check.readAllStandardOutput().contains("rmousebuttoncontrol.exe")) {
+        return;
+    }
+    QString localExe = QCoreApplication::applicationDirPath() + "/rmousebuttoncontrol.exe";
+    if (QFile::exists(localExe)) {
+        QProcess::startDetached(localExe, {}, QCoreApplication::applicationDirPath());
+    } else {
+        QProcess::startDetached("rmousebuttoncontrol.exe", {});
+    }
+#else
+    QProcess check;
+    check.start("pgrep", {"-x", "rmousebuttoncontrol"});
+    if (check.waitForFinished(1500) && check.exitCode() == 0 &&
+        !check.readAllStandardOutput().trimmed().isEmpty()) {
+        return;
+    }
+
+    QProcess unitCheck;
+    unitCheck.start("systemctl", {"--user", "cat", "rmousebuttoncontrol.service"});
+    if (unitCheck.waitForFinished(1500) && unitCheck.exitCode() == 0) {
+        QProcess::execute("systemctl", {"--user", "start", "rmousebuttoncontrol.service"});
+        return;
+    }
+
+    QStringList candidates = {
+        QCoreApplication::applicationDirPath() + "/rmousebuttoncontrol",
+        QDir::homePath() + "/.local/bin/rmousebuttoncontrol"
+    };
+    for (const QString& path : candidates) {
+        if (QFile::exists(path)) {
+            QProcess::startDetached(path, {});
+            return;
+        }
+    }
+    QProcess::startDetached("rmousebuttoncontrol", {});
+#endif
+}
+
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     setupUi();
     loadData();
     setupTray();
+    ensureDaemonRunning();
 }
 
 MainWindow::~MainWindow() {
@@ -637,6 +681,7 @@ void MainWindow::onOpenSettings() {
 void MainWindow::onApplyChanges() {
     Database::instance().saveAllProfiles(m_profiles);
     setDirty(false);
+    ensureDaemonRunning();
     qDebug() << "[GUI] Saved profiles to SQLite DB. Daemon will auto-reload.";
 }
 
@@ -991,7 +1036,8 @@ void MainWindow::applyTheme(int themeIndex) {
 }
 
 void MainWindow::setupTray() {
-    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+    // Launched from the daemon tray: the daemon already owns a tray icon.
+    if (QCoreApplication::arguments().contains("--no-tray") || !QSystemTrayIcon::isSystemTrayAvailable()) {
         return;
     }
 

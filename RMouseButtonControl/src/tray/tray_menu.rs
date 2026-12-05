@@ -104,7 +104,7 @@ impl RMouseTray {
         ];
         for path in &candidates {
             if Path::new(path).exists() || path == "rmouse-gui" {
-                if let Ok(_) = Command::new(path).spawn() {
+                if let Ok(_) = Command::new(path).arg("--no-tray").spawn() {
                     println!("[Tray] Launched Qt GUI from {path}");
                     return true;
                 }

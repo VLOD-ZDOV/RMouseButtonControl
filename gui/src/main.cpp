@@ -13,7 +13,8 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName("RMouseButtonControl");
     app.setWindowIcon(QIcon(":/mouse.png"));
 
-    if (QSystemTrayIcon::isSystemTrayAvailable()) {
+    const bool noTray = app.arguments().contains("--no-tray");
+    if (!noTray && QSystemTrayIcon::isSystemTrayAvailable()) {
         app.setQuitOnLastWindowClosed(false);
     }
 
@@ -29,7 +30,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!startMinimized || !QSystemTrayIcon::isSystemTrayAvailable()) {
+    if (noTray || !startMinimized || !QSystemTrayIcon::isSystemTrayAvailable()) {
         w.show();
     }
 
