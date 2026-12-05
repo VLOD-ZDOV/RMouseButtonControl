@@ -30,6 +30,26 @@ impl<S: Simulator + ?Sized + 'static, W: CurrentWindow + 'static> MouseHookServi
     }
 
     #[cfg(target_os = "linux")]
+    fn make_passthrough(device: &evdev::Device) -> Option<evdev::uinput::VirtualDevice> {
+        let mut builder = evdev::uinput::VirtualDevice::builder().ok()?
+            .name("RMouseButtonControl Passthrough")
+            .input_id(device.input_id());
+        if let Some(keys) = device.supported_keys() {
+            builder = builder.with_keys(keys).ok()?;
+        }
+        if let Some(axes) = device.supported_relative_axes() {
+            builder = builder.with_relative_axes(axes).ok()?;
+        }
+        match builder.build() {
+            Ok(dev) => Some(dev),
+            Err(err) => {
+                eprintln!("[MouseHookService] uinput passthrough unavailable: {err}");
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn try_run_evdev(&self) -> bool {
         let mut mice = Vec::new();
         for (path, device) in evdev::enumerate() {
@@ -57,77 +77,93 @@ impl<S: Simulator + ?Sized + 'static, W: CurrentWindow + 'static> MouseHookServi
             let detector = Arc::clone(&self.window_detector);
 
             let handle = std::thread::spawn(move || {
+                // Grab the device and re-emit unsuppressed events through a virtual
+                // clone, otherwise "block original input" cannot work on evdev.
+                let mut forward = Self::make_passthrough(&device);
+                if forward.is_some() {
+                    if let Err(err) = device.grab() {
+                        eprintln!("[MouseHookService] evdev grab failed: {err}, suppression disabled");
+                        forward = None;
+                    }
+                }
+                let mut frame: Vec<evdev::InputEvent> = Vec::new();
                 loop {
-                    match device.fetch_events() {
-                        Ok(events) => {
-                            for ev in events {
-                                match ev.event_type() {
-                                    evdev::EventType::KEY => {
-                                        let code = evdev::KeyCode::new(ev.code());
-                                        let mb = match code {
-                                            evdev::KeyCode::BTN_LEFT => Some(MouseButton::MouseButton1),
-                                            evdev::KeyCode::BTN_RIGHT => Some(MouseButton::MouseButton2),
-                                            evdev::KeyCode::BTN_MIDDLE => Some(MouseButton::MouseButton3),
-                                            evdev::KeyCode::BTN_SIDE => Some(MouseButton::MouseButton4),
-                                            evdev::KeyCode::BTN_EXTRA => Some(MouseButton::MouseButton5),
-                                            _ => None,
-                                        };
-                                        if let Some(button) = mb {
-                                            let state = if ev.value() == 1 {
-                                                MouseButtonState::Pressed
-                                            } else if ev.value() == 0 {
-                                                MouseButtonState::Released
-                                            } else {
-                                                continue;
-                                            };
-                                            let foreground = detector.get_foreground_window();
-                                            dispatcher.process_event(button, state, &foreground);
-                                        }
-                                    }
-                                    evdev::EventType::RELATIVE => {
-                                        let code = evdev::RelativeAxisCode(ev.code());
-                                        let foreground = detector.get_foreground_window();
-                                        match code {
-                                            evdev::RelativeAxisCode::REL_WHEEL => {
-                                                if ev.value() > 0 {
-                                                    dispatcher.process_event(
-                                                        MouseButton::MouseWheelUp,
-                                                        MouseButtonState::Pressed,
-                                                        &foreground,
-                                                    );
-                                                } else if ev.value() < 0 {
-                                                    dispatcher.process_event(
-                                                        MouseButton::MouseWheelDown,
-                                                        MouseButtonState::Pressed,
-                                                        &foreground,
-                                                    );
-                                                }
-                                            }
-                                            evdev::RelativeAxisCode::REL_HWHEEL => {
-                                                if ev.value() > 0 {
-                                                    dispatcher.process_event(
-                                                        MouseButton::MouseWheelRight,
-                                                        MouseButtonState::Pressed,
-                                                        &foreground,
-                                                    );
-                                                } else if ev.value() < 0 {
-                                                    dispatcher.process_event(
-                                                        MouseButton::MouseWheelLeft,
-                                                        MouseButtonState::Pressed,
-                                                        &foreground,
-                                                    );
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
+                    let events: Vec<evdev::InputEvent> = match device.fetch_events() {
+                        Ok(evs) => evs.collect(),
                         Err(err) => {
                             eprintln!("[MouseHookService] evdev fetch_events error: {err}");
                             break;
+                        }
+                    };
+                    for ev in events {
+                        let mut keep = true;
+                        match ev.event_type() {
+                            evdev::EventType::SYNCHRONIZATION => {
+                                if ev.code() == evdev::SynchronizationCode::SYN_REPORT.0 {
+                                    if let Some(fwd) = forward.as_mut() {
+                                        if !frame.is_empty() {
+                                            let _ = fwd.emit(&frame);
+                                        }
+                                    }
+                                    frame.clear();
+                                }
+                                continue;
+                            }
+                            evdev::EventType::MISC => continue,
+                            evdev::EventType::KEY => {
+                                let code = evdev::KeyCode::new(ev.code());
+                                let mb = match code {
+                                    evdev::KeyCode::BTN_LEFT => Some(MouseButton::MouseButton1),
+                                    evdev::KeyCode::BTN_RIGHT => Some(MouseButton::MouseButton2),
+                                    evdev::KeyCode::BTN_MIDDLE => Some(MouseButton::MouseButton3),
+                                    evdev::KeyCode::BTN_SIDE => Some(MouseButton::MouseButton4),
+                                    evdev::KeyCode::BTN_EXTRA => Some(MouseButton::MouseButton5),
+                                    _ => None,
+                                };
+                                if let Some(button) = mb {
+                                    let state = match ev.value() {
+                                        1 => Some(MouseButtonState::Pressed),
+                                        0 => Some(MouseButtonState::Released),
+                                        _ => None,
+                                    };
+                                    let foreground = detector.get_foreground_window();
+                                    if let Some(state) = state {
+                                        keep = !dispatcher.process_event(button, state, &foreground).should_suppress;
+                                    } else {
+                                        keep = !dispatcher.should_suppress_event(button, &foreground);
+                                    }
+                                }
+                            }
+                            evdev::EventType::RELATIVE => {
+                                let code = evdev::RelativeAxisCode(ev.code());
+                                let wheel = match code {
+                                    evdev::RelativeAxisCode::REL_WHEEL if ev.value() > 0 => Some(MouseButton::MouseWheelUp),
+                                    evdev::RelativeAxisCode::REL_WHEEL if ev.value() < 0 => Some(MouseButton::MouseWheelDown),
+                                    evdev::RelativeAxisCode::REL_HWHEEL if ev.value() > 0 => Some(MouseButton::MouseWheelRight),
+                                    evdev::RelativeAxisCode::REL_HWHEEL if ev.value() < 0 => Some(MouseButton::MouseWheelLeft),
+                                    _ => None,
+                                };
+                                let hires = match code {
+                                    evdev::RelativeAxisCode::REL_WHEEL_HI_RES if ev.value() > 0 => Some(MouseButton::MouseWheelUp),
+                                    evdev::RelativeAxisCode::REL_WHEEL_HI_RES if ev.value() < 0 => Some(MouseButton::MouseWheelDown),
+                                    evdev::RelativeAxisCode::REL_HWHEEL_HI_RES if ev.value() > 0 => Some(MouseButton::MouseWheelRight),
+                                    evdev::RelativeAxisCode::REL_HWHEEL_HI_RES if ev.value() < 0 => Some(MouseButton::MouseWheelLeft),
+                                    _ => None,
+                                };
+                                if let Some(button) = wheel {
+                                    let foreground = detector.get_foreground_window();
+                                    keep = !dispatcher
+                                        .process_event(button, MouseButtonState::Pressed, &foreground)
+                                        .should_suppress;
+                                } else if let Some(button) = hires {
+                                    let foreground = detector.get_foreground_window();
+                                    keep = !dispatcher.should_suppress_event(button, &foreground);
+                                }
+                            }
+                            _ => {}
+                        }
+                        if keep {
+                            frame.push(ev);
                         }
                     }
                 }
